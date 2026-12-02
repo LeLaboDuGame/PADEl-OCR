@@ -1,12 +1,20 @@
 #include "nn.h"
 #include "dataset.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
 #include <math.h>
 #include <time.h>
 
 #ifndef XOR
 #define XOR 1
 #endif
+
+static void print_usage(const char *prog){
+	fprintf(stderr, "Usage: %s [-m model] [-dtrain train_dataset]"
+		" [-dtest test_dataset] [-n epochs] [-lr learning_rate]\n", prog);
+}
 
 void sigmoid(float *Z, float *A, size_t n){
 	for(size_t i = 0; i < n; i++) A[i] = 1/(1 + exp(-Z[i]));
@@ -150,18 +158,60 @@ static int max_index(float *X, size_t n){
 }
 #endif
 
-int main(){
+int main(int argc, char **argv){
 	srand(time(NULL)); // Reset the randomisation seed
+
+#if XOR == 1
+	char *model_path = "xor_model.bin";
+	char *train_path = "xor_training_dataset.bin";
+	char *test_path = "xor_test_dataset.bin";
+	size_t epochs = 5000;
+	float learning_rate = 1e-1f;
+#else
+	char *model_path = "ocr_model.bin";
+	char *train_path = "ocr_train_dataset.bin";
+	char *test_path = "ocr_test_dataset.bin";
+	size_t epochs = 10;
+	float learning_rate = 5e-3f;
+#endif
+
+	for(int i = 1; i < argc; i++){
+		if(strcmp(argv[i], "-m") == 0 && i + 1 < argc){
+			model_path = argv[++i];
+		} else if(strcmp(argv[i], "-dtrain") == 0 && i + 1 < argc){
+			train_path = argv[++i];
+		} else if(strcmp(argv[i], "-dtest") == 0 && i + 1 < argc){
+			test_path = argv[++i];
+		} else if(strcmp(argv[i], "-n") == 0 && i + 1 < argc){
+			char *end = NULL;
+			errno = 0;
+			long value = strtol(argv[++i], &end, 10);
+			if(errno == ERANGE || end == argv[i]
+				|| *end != '\0' || value < 0){
+				fprintf(stderr, "Invalid epoch count: %s\n", argv[i]);
+				return -1;
+			}
+			epochs = (size_t)value;
+		} else if(strcmp(argv[i], "-lr") == 0 && i + 1 < argc){
+			char *end = NULL;
+			float value = strtof(argv[++i], &end);
+			if(*end != '\0' || !isfinite(value) || value <= 0.0f){
+				fprintf(stderr, "Invalid learning rate: %s\n", argv[i]);
+				return -1;
+			}
+			learning_rate = value;
+		} else {
+			fprintf(stderr, "Invalid argument: %s\n", argv[i]);
+			print_usage(argv[0]);
+			return -1;
+		}
+	}
 
 #if XOR == 1
 	#define n_layers 3
 	size_t layers[n_layers] = {2, 4, 1};
 	Activation activations[n_layers - 1] = {{sigmoid, dsigmoid}, {sigmoid, dsigmoid}};
 	Loss loss = {mse, dmse};
-
-	char model_path[] = "xor_model.bin";
-	char train_path[] = "xor_training_dataset.bin";
-	char test_path[] = "xor_test_dataset.bin";
 
 	printf("Loading model...\n");
 	struct neural_network *nn = load_model(model_path, loss, activations);
@@ -228,7 +278,8 @@ int main(){
 		return -1;
 	}
 
-	train(nn, caches, grads, d->input_data, d->output_data, d->dataset_length, 5000, 1e-1);
+	train(nn, caches, grads, d->input_data, d->output_data,
+		d->dataset_length, epochs, learning_rate);
 
 	printf("XOR results:\n");
 	float xor_inputs[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
@@ -260,10 +311,6 @@ int main(){
 	size_t layers[n_layers] = {28*28, 128, 64, 26};
 	Activation activations[n_layers - 1] = {{lrelu, dlrelu}, {lrelu, dlrelu}, {softmax, dsoftmax}};
 	Loss loss = {ce, dce};
-
-	char model_path[] = "ocr_model.bin";
-	char train_path[] = "ocr_train_dataset.bin";
-	char test_path[] = "ocr_test_dataset.bin";
 
 	printf("Loading model...\n");
 	struct neural_network *nn = load_model(model_path, loss, activations);
@@ -311,7 +358,8 @@ int main(){
 		return -1;
 	}
 
-	train(nn, caches, grads, d->input_data, d->output_data, d->dataset_length, 10, 5e-3);
+	train(nn, caches, grads, d->input_data, d->output_data,
+		d->dataset_length, epochs, learning_rate);
 
 	size_t good = 0, total = dt->dataset_length;
 	for(size_t i = 0; i < total; i++){

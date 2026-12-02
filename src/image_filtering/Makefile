@@ -18,5 +18,6 @@ $(TARGET): $(SRC) $(HEADERS)
 
 clean:
 	rm -f $(TARGET) $(FILTER_DIR)*.o
+	rm -f $(FILTER_DIR)cells/*.png
 
 .PHONY: all clean
