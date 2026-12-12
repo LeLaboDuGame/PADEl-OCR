@@ -2,27 +2,34 @@ from datasets import load_dataset
 import numpy as np
 import random
 import struct
-from PIL import ImageOps
 import time
+import argparse
+from pathlib import Path
+from PIL import ImageOps
 
 
 # ---------------- CONFIG ----------------
-TEST = "./letter_recognition/data/test-00000-of-00001-bc8b28dacaaa708d.parquet"
-TRAIN = "./letter_recognition/data/train-00000-of-00001-92b9aa4d471d61ab.parquet"
-PARQUET_FILE = TRAIN
-SAVE_FILE = "dataset.bin"
+HERE = Path(__file__).resolve().parent
+DATA_DIR = HERE / "letter_recognition" / "data"
 
-# Donne ici les labels que tu veux et combien d'elements par label.
-# Exemple : 100 random du label 0, puis 100 random du label 1, etc.
+# Valeurs par defaut (surchargeables via les options de la ligne de commande).
+DEFAULT_OUTPUT = "dataset.bin"
+DEFAULT_PER_LABEL = 10
+DEFAULT_SPLIT = "train"
+
 # Labels : 0=A, 1=B, ..., 25=Z
-LABEL_COUNTS = {i: 1000 for i in range(26)}
-# Exemple pour seulement 0 et 1 :
-# LABEL_COUNTS = {0: 100, 1: 100}
-
-# Seed pour le tirage aleatoire (reproductible). Mets None pour un tirage
-# different a chaque execution.
-SEED = int(time.time())
+ALL_LABELS = list(range(26))
 # ----------------------------------------
+
+
+def find_parquet(split):
+    """Retourne le fichier parquet correspondant au split demande."""
+    matches = sorted(DATA_DIR.glob(f"{split}-*.parquet"))
+    if not matches:
+        raise FileNotFoundError(
+            f"Aucun parquet '{split}-*.parquet' trouve dans {DATA_DIR}"
+        )
+    return matches[0]
 
 
 def preprocess(image):
@@ -37,63 +44,115 @@ def preprocess(image):
     return binary.flatten().tolist()  # 784 int, ordre ligne-major
 
 
+def parse_labels(value):
+    """Parse '--labels 0,1,2' en liste d'entiers."""
+    labels = []
+    for part in value.split(","):
+        part = part.strip()
+        if part == "":
+            continue
+        label = int(part)
+        if label not in ALL_LABELS:
+            raise argparse.ArgumentTypeError(
+                f"label invalide {label} (attendu entre 0 et 25)"
+            )
+        labels.append(label)
+    if not labels:
+        raise argparse.ArgumentTypeError("aucun label fourni")
+    return labels
+
+
 def main():
-    dataset = load_dataset("parquet", data_files=PARQUET_FILE)["train"]
+    parser = argparse.ArgumentParser(
+        description="Genere un dataset .bin (one-hot 26 + image 28x28) "
+                    "depuis le dataset letter_recognition."
+    )
+    parser.add_argument(
+        "-o", "--output", default=DEFAULT_OUTPUT,
+        help=f"fichier de sortie (defaut : {DEFAULT_OUTPUT})",
+    )
+    parser.add_argument(
+        "-n", "--per-label", type=int, default=DEFAULT_PER_LABEL,
+        help=f"nombre d'echantillons aleatoires par lettre (defaut : {DEFAULT_PER_LABEL})",
+    )
+    parser.add_argument(
+        "-s", "--split", choices=["train", "test"], default=DEFAULT_SPLIT,
+        help=f"split parquet a utiliser (defaut : {DEFAULT_SPLIT})",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=None,
+        help="graine du tirage aleatoire (defaut : aleatoire)",
+    )
+    parser.add_argument(
+        "--labels", type=parse_labels, default=None,
+        help="labels a garder, separes par des virgules (ex : 0,1,2). "
+             "Par defaut : toutes les lettres.",
+    )
+    args = parser.parse_args()
 
-    total = sum(LABEL_COUNTS.values())
-    print(f"Labels demandes : {LABEL_COUNTS}")
-    print(f"Total echantillons : {total}")
+    if args.per_label < 0:
+        parser.error("--per-label doit etre >= 0")
 
-    # compteurs : combien deja pris par label
-    taken = {label: 0 for label in LABEL_COUNTS}
-    needed = dict(LABEL_COUNTS)
+    labels = args.labels if args.labels is not None else ALL_LABELS
+    label_counts = {label: args.per_label for label in labels}
 
-    with open(SAVE_FILE, "wb") as f:
+    parquet_file = find_parquet(args.split)
+    dataset = load_dataset("parquet", data_files=str(parquet_file))["train"]
+
+    total = sum(label_counts.values())
+    print(f"Parquet        : {parquet_file}")
+    print(f"Labels demandes: {label_counts}")
+    print(f"Total          : {total} echantillons -> {args.output}")
+
+    # 1ere passe : on collecte TOUS les indices par label
+    by_label_idx = {label: [] for label in label_counts}
+    for idx, row in enumerate(dataset):
+        lbl = int(row["label"])
+        if lbl in by_label_idx:
+            by_label_idx[lbl].append(idx)
+
+    # tirage aleatoire : N indices random par label
+    seed = args.seed if args.seed is not None else int(time.time())
+    rng = random.Random(seed)
+    by_label_sampled = {}
+    for label in label_counts:
+        dispo = by_label_idx[label]
+        n = label_counts[label]
+        if len(dispo) < n:
+            print(f"WARNING: label {label} : demande {n}, "
+                  f"trouve seulement {len(dispo)} dans le parquet.")
+            by_label_sampled[label] = dispo
+        else:
+            by_label_sampled[label] = rng.sample(dispo, n)
+
+    # 2eme passe : on melange TOUT (pas N A puis N B cote a cote)
+    all_picks = []
+    for label in label_counts.keys():
+        for idx in by_label_sampled[label]:
+            all_picks.append((label, idx))
+    rng.shuffle(all_picks)
+
+    # On ecrit reellement le nombre d'echantillons retenus (utile si un label
+    # demandait plus que disponible).
+    written_total = len(all_picks)
+
+    with open(args.output, "wb") as f:
         # header : {nombre de data en unsigned long int} = uint64 little-endian (8 octets)
-        f.write(struct.pack("<Q", total))
-
-        # 1ere passe : on collecte TOUS les indices par label
-        by_label_idx = {label: [] for label in needed}
-        for idx, row in enumerate(dataset):
-            lbl = int(row["label"])
-            if lbl in needed:
-                by_label_idx[lbl].append(idx)
-
-        # tirage aleatoire : N indices random par label
-        rng = random.Random(SEED)
-        by_label_sampled = {}
-        for label in needed:
-            dispo = by_label_idx[label]
-            n = needed[label]
-            if len(dispo) < n:
-                print(f"WARNING: label {label} : demande {n}, "
-                      f"trouve seulement {len(dispo)} dans le parquet.")
-                by_label_sampled[label] = dispo
-            else:
-                by_label_sampled[label] = rng.sample(dispo, n)
-
-        # 2eme passe : on melange TOUT (pas 100 A puis 100 B cote a cote)
-        # liste globale (label, idx) puis shuffle
-        all_picks = []
-        for label in needed.keys():
-            for idx in by_label_sampled[label]:
-                all_picks.append((label, idx))
-        rng.shuffle(all_picks)
+        f.write(struct.pack("<Q", written_total))
 
         written = 0
         for label, idx in all_picks:
-                img = dataset[idx]["image"]
-                flat = preprocess(img)  # liste de 784 int (0/1)
-                # one-hot 26 cases : 1 a la case de la lettre, 0 ailleurs
-                one_hot = [0.0] * 26
-                one_hot[int(label)] = 1.0
-                f.write(struct.pack("<26f", *one_hot))  # 26 x float32
-                # {flatten image 28x28} = 784 x float32 little-endian (0.0/1.0)
-                f.write(struct.pack("<784f", *[float(x) for x in flat]))
-                taken[label] += 1
-                written += 1
+            img = dataset[idx]["image"]
+            flat = preprocess(img)  # liste de 784 int (0/1)
+            # one-hot 26 cases : 1 a la case de la lettre, 0 ailleurs
+            one_hot = [0.0] * 26
+            one_hot[int(label)] = 1.0
+            f.write(struct.pack("<26f", *one_hot))  # 26 x float32
+            # {flatten image 28x28} = 784 x float32 little-endian (0.0/1.0)
+            f.write(struct.pack("<784f", *[float(x) for x in flat]))
+            written += 1
 
-        print(f"Ecrit {written}/{total} echantillons dans {SAVE_FILE}")
+    print(f"Ecrit {written}/{total} echantillons dans {args.output} (seed={seed})")
 
     # rappel du format binaire pour lecture en C :
     #   unsigned long nb;  fread(&nb, 8, 1, f);   // '<Q'

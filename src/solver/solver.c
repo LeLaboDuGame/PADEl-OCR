@@ -122,6 +122,7 @@ int solve(const Grid *g, const char *word, int out[4]){
     return 0;
 }
 
+#ifndef SOLVER_NO_MAIN
 int main(int argc, char **argv){
     if (argc != 3) {
         fprintf(stderr, "Usage: %s <grid_file> <word>\n", argv[0]);
@@ -154,4 +155,5 @@ int main(int argc, char **argv){
     }
     return EXIT_SUCCESS;
 }
+#endif
 

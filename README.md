@@ -11,7 +11,8 @@ The project is still in progress. At the moment the repository contains:
 
 ## Build
 
-You need gcc, make, SDL2, SDL2_image and pkg-config.
+You need gcc, make, SDL2, SDL2_image, FreeType and pkg-config. The GUI uses
+an Arial-compatible TTF (Liberation Sans is picked automatically).
 
 From the root of the repository:
 
@@ -23,6 +24,7 @@ This builds:
 - `src/solver/solver`
 - `src/neural_network/xor`
 - `src/neural_network/ocr`
+- `src/gui/gui`
 
 To remove the generated files:
 
@@ -49,6 +51,49 @@ rotates the image by the given angle in degrees before the cell extraction.
 The first argument is the grid file, the second one is the word to find.
 The program prints the coordinates of the first and last letter of the word,
 or `Not Found` if the word is not in the grid.
+
+### Step-by-step GUI
+
+    cd src/gui
+    ./gui
+
+The SDL2 window shows the pipeline one step at a time: source image, filtered
+image with the detected grid, letters read by the OCR, solver result and the
+image with the found words crossed out. Use `SUIVANT` / `PRECEDENT` (or the
+arrow keys) to move between the steps, `QUITTER` or `Escape` to exit.
+
+The GUI is self-contained: give it a grid image and it reads the printed word
+list itself, runs the OCR and solves the grid. You can drag and drop an image
+on the window, use the `GRILLE` / `MODELE` selectors at the bottom, or press
+`G` / `M` to cycle (hold `Shift` to go back) and `R` to run again.
+
+Options:
+
+    -i, --image <path>     grid image (default: demo image in images/)
+    -m, --model <path>     OCR model (default: trained model in save/)
+    -w, --words <path>     optional reference word list (one word per line)
+        --start-step <n>   start on step 1..5
+        --dump             print the OCR grid and the solutions, no window
+        --frames <n>       render n frames then quit (used for smoke tests)
+
+The GUI is expected to be run from the repository root or from `src/gui`
+(both paths are accepted). The `images/` and `save/` folders are scanned to
+fill the selectors, and `dataset_and_ocr_model/` is scanned for models too.
+
+### Dataset generation
+
+The `dataset_pretreatment` folder builds the binary datasets from the
+letter_recognition parquet files. A Makefile wraps the script:
+
+    cd dataset_pretreatment
+    make                  # dataset.bin with 10 random samples per letter
+    make PER_LABEL=20     # 20 random samples per letter
+    make SEED=42          # reproducible random draw
+    make train-test       # ocr_train_dataset.bin + ocr_test_dataset.bin
+
+`PER_LABEL` is the number of examples per letter (26 letters), so the default
+`make` writes `10*26 = 260` examples to `dataset.bin`. `make train-test` builds
+a training and a test dataset with the names expected by the OCR program.
 
 ### Neural network
 

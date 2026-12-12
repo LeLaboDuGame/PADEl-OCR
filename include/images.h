@@ -34,6 +34,7 @@ int max_value(const int *projection, int len);
 int find_lines(const int *projection, int len, int **positions);
 int detect_grid_lines(const Image *img, int **cols, int *ncols,int **rows, int *nrows);
 Image *image_crop(const Image *src, int x, int y, int w, int h);
+Image *image_resize_to(const Image *src, int w, int h);
 Image *image_resize_28(const Image *src);
 int save_cells(const Image *gray, const int *cols, int ncols, const int *rows, int nrows);
 void compute_histogram(const Image *src, int hist[256]);
@@ -47,5 +48,38 @@ double estimate_skew_angle(const Image *bin);
 int detect_grid_from_letters(const Image *bin, int **cols, int *ncols,int **rows, int *nrows);
 int lines_are_regular(const int *p, int n);
 int save_words(const Image *gray, const Image *bin, const int *cols, int ncols,const int *rows, int nrows);
+
+// In-memory results of the parser, used by the GUI so it does not have to
+// go through PNG files.
+typedef struct {
+    Image ***cells;     // cells[row][col], raw grayscale crops
+    int rows;
+    int cols;
+} CellGrid;
+
+typedef struct {
+    Image **letters;    // letters of one word, left to right, each one 28x28
+    int count;
+} Word;
+
+typedef struct {
+    Word *words;
+    int count;
+} WordList;
+
+// Cut every grid cell out of the grayscale image. The OCR normalises each
+// crop before sending it to the network. Returns NULL on failure.
+CellGrid *extract_cells(const Image *gray, const int *cols, int ncols,
+                        const int *rows, int nrows);
+
+void free_cell_grid(CellGrid *grid);
+
+// Cut the word list (everything outside the grid) into letter images.
+// Returns NULL on failure.
+WordList *extract_words(const Image *gray, const Image *bin,
+                        const int *cols, int ncols,
+                        const int *rows, int nrows);
+
+void free_word_list(WordList *list);
 
 #endif

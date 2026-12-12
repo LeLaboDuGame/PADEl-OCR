@@ -19,10 +19,13 @@ Image *image_crop(const Image *src, int x, int y, int w, int h){
     return out;
 }
 
-Image *image_resize_28(const Image *src) {
-    int target_w = 28;
-    int target_h = 28;
-    
+// Bilinear resize to any size. Used both for the 28x28 cells and for the
+// tighter OCR normalization (crop to the ink, then resize to a smaller square).
+Image *image_resize_to(const Image *src, int target_w, int target_h) {
+    if (!src || target_w <= 0 || target_h <= 0) {
+        return NULL;
+    }
+
     Image *out = image_create(target_w, target_h);
     if (!out) {
         return NULL;
@@ -33,13 +36,25 @@ Image *image_resize_28(const Image *src) {
 
     for (int j = 0; j < target_h; j++) {
         for (int i = 0; i < target_w; i++) {
-            // Position of the src img
-            float gx = i * scale_x;
-            float gy = j * scale_y;
+            // Sample at the centre of the source pixel (same mapping as PIL)
+            float gx = (i + 0.5f) * scale_x - 0.5f;
+            float gy = (j + 0.5f) * scale_y - 0.5f;
+            if (gx < 0.0f) {
+                gx = 0.0f;
+            }
+            if (gy < 0.0f) {
+                gy = 0.0f;
+            }
 
             // Coordonnates of the 4 pixels around
             int gxi = (int)gx;
             int gyi = (int)gy;
+            if (gxi >= src->w) {
+                gxi = src->w - 1;
+            }
+            if (gyi >= src->h) {
+                gyi = src->h - 1;
+            }
 
             // interpolation wheight computation
             float tx = gx - gxi;
@@ -60,12 +75,22 @@ Image *image_resize_28(const Image *src) {
             float bottom = c01 + tx * (c11 - c01);
             float value = top + ty * (bottom - top);
 
-            // Fills the pixels in out
-            out->data[j * target_w + i] = (unsigned char)value;
+            // Fills the pixels in out (round instead of truncate so the
+            // result matches the reference bilinear resampling)
+            if (value < 0.0f) {
+                value = 0.0f;
+            } else if (value > 255.0f) {
+                value = 255.0f;
+            }
+            out->data[j * target_w + i] = (unsigned char)(value + 0.5f);
         }
     }
 
     return out;
+}
+
+Image *image_resize_28(const Image *src) {
+    return image_resize_to(src, 28, 28);
 }
 
 //cuts every cell of the grid out of the grayscale image and saves each one as cells/cell_(rows)_(cols).png
@@ -335,4 +360,319 @@ int save_words(const Image *gray, const Image *bin, const int *cols, int ncols,
     free(ye);
     free_image(work);
     return (status == 0) ? words : -1;
+}
+
+// ---------------------------------------------------------------------------
+// In-memory extraction (used by the GUI)
+// ---------------------------------------------------------------------------
+
+CellGrid *extract_cells(const Image *gray, const int *cols, int ncols,
+                        const int *rows, int nrows){
+    if (!gray || !cols || !rows || ncols < 2 || nrows < 2){
+        return NULL;
+    }
+
+    int rows_count = nrows - 1;
+    int cols_count = ncols - 1;
+
+    CellGrid *grid = malloc(sizeof(CellGrid));
+    if (!grid){
+        return NULL;
+    }
+    grid->rows = rows_count;
+    grid->cols = cols_count;
+    grid->cells = malloc(sizeof(Image **) * rows_count);
+    if (!grid->cells){
+        free(grid);
+        return NULL;
+    }
+    for (int r = 0; r < rows_count; r++){
+        grid->cells[r] = calloc(cols_count, sizeof(Image *));
+        if (!grid->cells[r]){
+            free_cell_grid(grid);
+            return NULL;
+        }
+    }
+
+    int margin = (cols[1] - cols[0]) / 8;
+    for (int r = 0; r < rows_count; r++){
+        for (int c = 0; c < cols_count; c++){
+            int x = cols[c] + margin;
+            int y = rows[r] + margin;
+            int w = cols[c + 1] - cols[c] - 2 * margin;
+            int h = rows[r + 1] - rows[r] - 2 * margin;
+
+            // Keep the raw crop: the OCR normalisation crops the ink and
+            // resizes it only once, which preserves thin details like the
+            // middle of an 'M'.
+            Image *cell = image_crop(gray, x, y, w, h);
+            if (!cell){
+                free_cell_grid(grid);
+                return NULL;
+            }
+            grid->cells[r][c] = cell;
+        }
+    }
+    return grid;
+}
+
+void free_cell_grid(CellGrid *grid){
+    if (!grid){
+        return;
+    }
+    if (grid->cells){
+        for (int r = 0; r < grid->rows; r++){
+            if (grid->cells[r]){
+                for (int c = 0; c < grid->cols; c++){
+                    free_image(grid->cells[r][c]);
+                }
+                free(grid->cells[r]);
+            }
+        }
+        free(grid->cells);
+    }
+    free(grid);
+}
+
+static void free_word_letters(Word *w){
+    if (!w){
+        return;
+    }
+    for (int i = 0; i < w->count; i++){
+        free_image(w->letters[i]);
+    }
+    free(w->letters);
+    w->letters = NULL;
+    w->count = 0;
+}
+
+static int push_letter(Word *w, int *capacity, Image *letter){
+    if (w->count == *capacity){
+        int new_capacity = (*capacity) ? (*capacity) * 2 : 8;
+        Image **tmp = realloc(w->letters, sizeof(Image *) * new_capacity);
+        if (!tmp){
+            return -1;
+        }
+        w->letters = tmp;
+        *capacity = new_capacity;
+    }
+    w->letters[w->count++] = letter;
+    return 0;
+}
+
+// Append the letters of the current word to the list. Very short groups are
+// dropped: they are usually the separators between two words in the list.
+static int append_word(WordList *list, int *capacity, Word *current){
+    if (current->count == 0){
+        return 0;
+    }
+    if (current->count < 2){
+        free_word_letters(current);
+        return 0;
+    }
+    if (list->count == *capacity){
+        int new_capacity = (*capacity) ? (*capacity) * 2 : 8;
+        Word *tmp = realloc(list->words, sizeof(Word) * new_capacity);
+        if (!tmp){
+            return -1;
+        }
+        list->words = tmp;
+        *capacity = new_capacity;
+    }
+    list->words[list->count++] = *current;
+    current->letters = NULL;
+    current->count = 0;
+    return 0;
+}
+
+// Same logic as save_word(), but keeps the letters in memory instead of
+// writing them to words/word_WW_LL.png. A wide gap starts a new word so the
+// OCR result is split like the reference list.
+static int extract_word_letters(const Image *gray, const Image *work,
+                                int ys, int ye, WordList *list, int *capacity){
+    int band_h = ye - ys + 1;
+    Image *band = image_crop(work, 0, ys, work->w, band_h);
+    if (!band){
+        return -1;
+    }
+    int *proj = ink_per_col(band);
+    if (!proj){
+        free_image(band);
+        return -1;
+    }
+
+    int *xs = malloc((work->w / 2 + 2) * sizeof(int));
+    int *xe = malloc((work->w / 2 + 2) * sizeof(int));
+    if (!xs || !xe){
+        free(proj);
+        free(xs);
+        free(xe);
+        free_image(band);
+        return -1;
+    }
+    int n = find_runs(proj, work->w, 1, xs, xe);
+    free(proj);
+
+    int gap_threshold = band_h / 2;
+    if (gap_threshold < 4){
+        gap_threshold = 4;
+    }
+
+    Word current;
+    current.letters = NULL;
+    current.count = 0;
+    int current_capacity = 0;
+    int last_xe = -1;
+
+    for (int k = 0; k < n; k++){
+        int bw = xe[k] - xs[k] + 1;
+        if (bw < 3){
+            continue;
+        }
+
+        // Measure the ink height of this run. A short glyph (dash, dot,
+        // comma...) is a separator between two words, not a letter.
+        int top = band_h;
+        int bottom = -1;
+        for (int x = xs[k]; x <= xe[k]; x++){
+            for (int y = 0; y < band_h; y++){
+                if (band->data[y * band->w + x] < 128){
+                    if (y < top){
+                        top = y;
+                    }
+                    if (y > bottom){
+                        bottom = y;
+                    }
+                }
+            }
+        }
+        int glyph_h = (bottom >= 0) ? bottom - top + 1 : 0;
+        int is_separator = glyph_h > 0 && glyph_h < band_h / 2;
+
+        if (is_separator || (last_xe >= 0 && xs[k] - last_xe > gap_threshold)){
+            if (append_word(list, capacity, &current) != 0){
+                free_word_letters(&current);
+                free(xs);
+                free(xe);
+                free_image(band);
+                return -1;
+            }
+            current_capacity = 0;
+        }
+        last_xe = xe[k];
+        if (is_separator){
+            continue;
+        }
+        int lw = bw + 2;
+        int lh = band_h + 2;
+        int side = ((lw > lh) ? lw : lh) * 3 / 2;
+        if (side < 1){
+            side = 1;
+        }
+
+        Image *letter = letter_on_square(gray, xs[k] - 1, ys - 1, lw, lh, side);
+        if (!letter){
+            free_word_letters(&current);
+            free(xs);
+            free(xe);
+            free_image(band);
+            return -1;
+        }
+        // Keep the padded square as-is: predict_letter() normalises it the
+        // same way as the grid cells (single resize).
+        if (push_letter(&current, &current_capacity, letter) != 0){
+            free_image(letter);
+            free_word_letters(&current);
+            free(xs);
+            free(xe);
+            free_image(band);
+            return -1;
+        }
+    }
+
+    if (append_word(list, capacity, &current) != 0){
+        free_word_letters(&current);
+        free(xs);
+        free(xe);
+        free_image(band);
+        return -1;
+    }
+
+    free(xs);
+    free(xe);
+    free_image(band);
+    return 0;
+}
+
+WordList *extract_words(const Image *gray, const Image *bin,
+                        const int *cols, int ncols,
+                        const int *rows, int nrows){
+    if (!gray || !bin || !cols || !rows || ncols < 2 || nrows < 2){
+        return NULL;
+    }
+
+    Image *work = image_create(bin->w, bin->h);
+    if (!work){
+        return NULL;
+    }
+    memcpy(work->data, bin->data, (size_t)bin->w * bin->h);
+    int pad = 4;
+    erase_rect(work, cols[0] - pad, rows[0] - pad,
+               cols[ncols - 1] + pad, rows[nrows - 1] + pad);
+
+    int *proj = ink_per_row(work);
+    int *ys = malloc((work->h / 2 + 2) * sizeof(int));
+    int *ye = malloc((work->h / 2 + 2) * sizeof(int));
+    if (!proj || !ys || !ye){
+        free(proj);
+        free(ys);
+        free(ye);
+        free_image(work);
+        return NULL;
+    }
+    int threshold = max_of(proj, work->h) / 30;
+    if (threshold < 1){
+        threshold = 1;
+    }
+    int n = find_runs(proj, work->h, threshold, ys, ye);
+    free(proj);
+
+    WordList *list = calloc(1, sizeof(WordList));
+    if (!list){
+        free(ys);
+        free(ye);
+        free_image(work);
+        return NULL;
+    }
+
+    int capacity = 0;
+    for (int k = 0; k < n; k++){
+        if (ye[k] - ys[k] + 1 < 8){
+            continue;
+        }
+        if (extract_word_letters(gray, work, ys[k], ye[k],
+                                 list, &capacity) != 0){
+            free(ys);
+            free(ye);
+            free_image(work);
+            free_word_list(list);
+            return NULL;
+        }
+    }
+
+    free(ys);
+    free(ye);
+    free_image(work);
+    return list;
+}
+
+void free_word_list(WordList *list){
+    if (!list){
+        return;
+    }
+    for (int i = 0; i < list->count; i++){
+        free_word_letters(&list->words[i]);
+    }
+    free(list->words);
+    free(list);
 }
