@@ -485,6 +485,104 @@ static int append_word(WordList *list, int *capacity, Word *current){
     return 0;
 }
 
+static int int_compare(const void *a, const void *b){
+    int ia = *(const int *)a;
+    int ib = *(const int *)b;
+    return (ia > ib) - (ia < ib);
+}
+
+/*
+ * Two letters can touch (for example "AY" or "TA" in some fonts), which makes
+ * the column projection report a single wide run. Split those runs when they
+ * are much wider than the median glyph and have a deep projection valley in
+ * their central part. The valley is what separates the two letters; normal
+ * wide glyphs such as M or W do not have a deep enough valley.
+ */
+static int split_wide_runs(int *xs, int *xe, int n, const int *proj,
+                           int band_h){
+    if (n <= 1){
+        return n;
+    }
+    int *widths = malloc((size_t)n * sizeof(int));
+    if (!widths){
+        return n;
+    }
+    for (int i = 0; i < n; i++){
+        widths[i] = xe[i] - xs[i] + 1;
+    }
+    qsort(widths, (size_t)n, sizeof(int), int_compare);
+    int median;
+    if (n >= 3){
+        median = widths[n / 2];
+    } else if (n == 2){
+        median = widths[0];
+    } else {
+        median = band_h * 2 / 3;
+    }
+    free(widths);
+    if (median < 1){
+        median = 1;
+    }
+
+    int *out_s = malloc((size_t)(2 * n + 2) * sizeof(int));
+    int *out_e = malloc((size_t)(2 * n + 2) * sizeof(int));
+    if (!out_s || !out_e){
+        free(out_s);
+        free(out_e);
+        return n;
+    }
+
+    int m = 0;
+    for (int i = 0; i < n; i++){
+        int s = xs[i];
+        int e = xe[i];
+        int w = e - s + 1;
+        int split = -1;
+
+        if (w > median * 16 / 10 && w >= 8){
+            int lo = s + w / 4;
+            int hi = s + (w * 3) / 4;
+            int min_x = lo;
+            for (int x = lo + 1; x <= hi; x++){
+                if (proj[x] < proj[min_x]){
+                    min_x = x;
+                }
+            }
+            int max_v = 0;
+            for (int x = s; x <= e; x++){
+                if (proj[x] > max_v){
+                    max_v = proj[x];
+                }
+            }
+            if (max_v > 0 && proj[min_x] * 100 <= max_v * 35
+                && min_x - s >= 3 && e - min_x >= 3){
+                split = min_x;
+            }
+        }
+
+        if (split > 0){
+            out_s[m] = s;
+            out_e[m] = split;
+            m++;
+            out_s[m] = split + 1;
+            out_e[m] = e;
+            m++;
+        } else {
+            out_s[m] = s;
+            out_e[m] = e;
+            m++;
+        }
+    }
+
+    for (int i = 0; i < m; i++){
+        xs[i] = out_s[i];
+        xe[i] = out_e[i];
+    }
+    free(out_s);
+    free(out_e);
+    return m;
+}
+
 // Same logic as save_word(), but keeps the letters in memory instead of
 // writing them to words/word_WW_LL.png. A wide gap starts a new word so the
 // OCR result is split like the reference list.
@@ -501,8 +599,8 @@ static int extract_word_letters(const Image *gray, const Image *work,
         return -1;
     }
 
-    int *xs = malloc((work->w / 2 + 2) * sizeof(int));
-    int *xe = malloc((work->w / 2 + 2) * sizeof(int));
+    int *xs = malloc((2 * work->w + 2) * sizeof(int));
+    int *xe = malloc((2 * work->w + 2) * sizeof(int));
     if (!xs || !xe){
         free(proj);
         free(xs);
@@ -511,9 +609,10 @@ static int extract_word_letters(const Image *gray, const Image *work,
         return -1;
     }
     int n = find_runs(proj, work->w, 1, xs, xe);
+    n = split_wide_runs(xs, xe, n, proj, band_h);
     free(proj);
 
-    int gap_threshold = band_h / 2;
+    int gap_threshold = band_h * 3 / 2;
     if (gap_threshold < 4){
         gap_threshold = 4;
     }

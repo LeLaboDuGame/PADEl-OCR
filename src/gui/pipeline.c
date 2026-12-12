@@ -6,6 +6,36 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef enum {
+    OCR_SQUARE = 0,
+    OCR_WH = 1
+} OcrMode;
+
+typedef struct {
+    OcrMode mode;
+    int ink;
+    int pad;
+    int target;   // side of the resized square pane
+    int tw, th;   // size of the resized rectangular pane
+} OcrConfig;
+
+#define WORD_CONFIG_COUNT 3
+#define GRID_CONFIG_COUNT 2
+
+// The word-list letters and the grid letters have different stroke sizes, and
+// no single normalisation works for every screenshot, so we try a few and keep
+// the one the solver agrees with the most.
+static const OcrConfig WORD_CONFIGS[WORD_CONFIG_COUNT] = {
+    {OCR_SQUARE, 64, 2, 21, 0, 0},
+    {OCR_SQUARE, 128, 2, 24, 0, 0},
+    {OCR_WH, 128, 1, 0, 18, 20},
+};
+
+static const OcrConfig GRID_CONFIGS[GRID_CONFIG_COUNT] = {
+    {OCR_SQUARE, 96, 2, 20, 0, 0},
+    {OCR_WH, 128, 1, 0, 18, 20},
+};
+
 // The OCR network only does inference here, so the backward functions and the
 // loss are never called. They still have to exist because the API stores them.
 static void lrelu_forward(float *Z, float *A, size_t n){
@@ -198,16 +228,85 @@ static Image *normalize_letter(const Image *cell, int ink_threshold,
     return canvas;
 }
 
-static char predict_letter(Pipeline *p, const Image *cell, int from_word_list){
+static Image *normalize_letter_wh(const Image *cell, int ink_threshold,
+                                  int pad, int tw, int th){
+    int min_x = cell->w;
+    int min_y = cell->h;
+    int max_x = -1;
+    int max_y = -1;
+
+    for (int y = 0; y < cell->h; y++){
+        for (int x = 0; x < cell->w; x++){
+            if (cell->data[y * cell->w + x] < ink_threshold){
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
+    }
+    if (max_x < 0){
+        return NULL;
+    }
+
+    min_x -= pad;
+    min_y -= pad;
+    max_x += pad;
+    max_y += pad;
+    if (min_x < 0) min_x = 0;
+    if (min_y < 0) min_y = 0;
+    if (max_x >= cell->w) max_x = cell->w - 1;
+    if (max_y >= cell->h) max_y = cell->h - 1;
+
+    int w = max_x - min_x + 1;
+    int h = max_y - min_y + 1;
+    Image *crop = image_create(w, h);
+    if (!crop){
+        return NULL;
+    }
+    for (int y = 0; y < h; y++){
+        for (int x = 0; x < w; x++){
+            crop->data[y * w + x] =
+                cell->data[(min_y + y) * cell->w + min_x + x];
+        }
+    }
+
+    Image *small = image_resize_to(crop, tw, th);
+    free_image(crop);
+    if (!small){
+        return NULL;
+    }
+
+    Image *canvas = image_create(28, 28);
+    if (!canvas){
+        free_image(small);
+        return NULL;
+    }
+    memset(canvas->data, 255, 28 * 28);
+    int cx = (28 - tw) / 2;
+    int cy = (28 - th) / 2;
+    for (int y = 0; y < th; y++){
+        for (int x = 0; x < tw; x++){
+            canvas->data[(cy + y) * 28 + cx + x] = small->data[y * tw + x];
+        }
+    }
+    free_image(small);
+    return canvas;
+}
+
+static char predict_letter_cfg(Pipeline *p, const Image *cell,
+                               const OcrConfig *cfg){
     if (!p->ocr_ok || !p->nn || !p->caches){
         return '?';
     }
 
-    // The grid cells and the word-list letters have slightly different
-    // stroke sizes, so they use their own normalisation settings.
-    Image *normalized = from_word_list
-        ? normalize_letter(cell, 64, 2, 21)
-        : normalize_letter(cell, 96, 2, 20);
+    Image *normalized = NULL;
+    if (cfg->mode == OCR_WH){
+        normalized = normalize_letter_wh(cell, cfg->ink, cfg->pad,
+                                        cfg->tw, cfg->th);
+    } else {
+        normalized = normalize_letter(cell, cfg->ink, cfg->pad, cfg->target);
+    }
     if (!normalized){
         return '?';
     }
@@ -234,7 +333,8 @@ static char predict_letter(Pipeline *p, const Image *cell, int from_word_list){
     return (char)('A' + best);
 }
 
-static char *ocr_word(Pipeline *p, const Word *word){
+static char *ocr_word_cfg(Pipeline *p, const Word *word,
+                          const OcrConfig *cfg){
     if (word->count <= 0){
         return NULL;
     }
@@ -243,7 +343,7 @@ static char *ocr_word(Pipeline *p, const Word *word){
         return NULL;
     }
     for (int i = 0; i < word->count; i++){
-        text[i] = predict_letter(p, word->letters[i], 1);
+        text[i] = predict_letter_cfg(p, word->letters[i], cfg);
     }
     text[word->count] = '\0';
     return text;
@@ -307,7 +407,176 @@ static int targets_from_ocr(Pipeline *p){
     return 0;
 }
 
-static int solve_targets(Pipeline *p){
+static void predict_probs_cfg(Pipeline *p, const Image *cell,
+                              const OcrConfig *cfg, float probs[26]){
+    for (int i = 0; i < 26; i++){
+        probs[i] = 0.0f;
+    }
+    if (!p->ocr_ok || !p->nn || !p->caches){
+        return;
+    }
+
+    Image *normalized = NULL;
+    if (cfg->mode == OCR_WH){
+        normalized = normalize_letter_wh(cell, cfg->ink, cfg->pad,
+                                        cfg->tw, cfg->th);
+    } else {
+        normalized = normalize_letter(cell, cfg->ink, cfg->pad, cfg->target);
+    }
+    if (!normalized){
+        return;
+    }
+
+    float input[784];
+    for (int i = 0; i < 784; i++){
+        input[i] = (normalized->data[i] < 128) ? 1.0f : 0.0f;
+    }
+    free_image(normalized);
+
+    forward(p->nn, input, p->caches);
+    float *out = p->caches[p->nn->len].A;
+    size_t count = p->nn->output_neural_len;
+    double sum = 0.0;
+    for (size_t i = 0; i < count && i < 26; i++){
+        sum += exp((double)out[i]);
+    }
+    if (sum <= 0.0){
+        return;
+    }
+    for (size_t i = 0; i < count && i < 26; i++){
+        probs[i] = (float)(exp((double)out[i]) / sum);
+    }
+}
+
+static void build_grid_cfg(Pipeline *p, const OcrConfig *cfg, Grid *out){
+    out->rows = p->cells->rows;
+    out->cols = p->cells->cols;
+    for (int r = 0; r < out->rows; r++){
+        for (int c = 0; c < out->cols; c++){
+            out->grid[r][c] = predict_letter_cfg(p, p->cells->cells[r][c],
+                                                 cfg);
+        }
+    }
+}
+
+static int count_found(const Grid *grid, char **words, int count){
+    int found = 0;
+    for (int i = 0; i < count; i++){
+        if (!words[i] || words[i][0] == '\0'){
+            continue;
+        }
+        int out[4];
+        if (solve(grid, words[i], out)){
+            found++;
+        }
+    }
+    return found;
+}
+
+// When the OCR text is close to the real word but not exact, the solver cannot
+// match it. Search the grid for the most likely path instead, so the answer is
+// still located. The word keeps the OCR spelling, but the line is useful.
+static void probability_fallback(Pipeline *p, const OcrConfig *cfg){
+    int rows = p->grid.rows;
+    int cols = p->grid.cols;
+    if (rows <= 0 || cols <= 0){
+        return;
+    }
+
+    int missing = 0;
+    for (int i = 0; i < p->target_count; i++){
+        if (!p->results[i].found){
+            missing++;
+        }
+    }
+    if (missing == 0){
+        return;
+    }
+
+    float (*probs)[26] = malloc((size_t)rows * cols * sizeof(*probs));
+    if (!probs){
+        return;
+    }
+    for (int r = 0; r < rows; r++){
+        for (int c = 0; c < cols; c++){
+            predict_probs_cfg(p, p->cells->cells[r][c], cfg,
+                              probs[r * cols + c]);
+        }
+    }
+
+    static const int dirs[8][2] = {
+        {0, 1}, {1, 0}, {0, -1}, {-1, 0},
+        {1, 1}, {1, -1}, {-1, 1}, {-1, -1}
+    };
+
+    for (int i = 0; i < p->target_count; i++){
+        if (p->results[i].found){
+            continue;
+        }
+        const char *word = p->targets[i];
+        if (!word){
+            continue;
+        }
+        int len = (int)strlen(word);
+        if (len <= 0 || len > MAX_SIZE){
+            continue;
+        }
+
+        double best = -1e300;
+        int best_r = -1;
+        int best_c = -1;
+        int best_d = -1;
+        for (int r = 0; r < rows; r++){
+            for (int c = 0; c < cols; c++){
+                for (int d = 0; d < 8; d++){
+                    int dr = dirs[d][0];
+                    int dc = dirs[d][1];
+                    int er = r + dr * (len - 1);
+                    int ec = c + dc * (len - 1);
+                    if (er < 0 || er >= rows || ec < 0 || ec >= cols){
+                        continue;
+                    }
+                    double score = 0.0;
+                    int rr = r;
+                    int cc = c;
+                    for (int k = 0; k < len; k++){
+                        int ch = word[k] - 'A';
+                        if (ch < 0 || ch >= 26){
+                            score = -1e300;
+                            break;
+                        }
+                        double pr = probs[rr * cols + cc][ch];
+                        if (pr < 1e-12){
+                            pr = 1e-12;
+                        }
+                        score += log(pr);
+                        rr += dr;
+                        cc += dc;
+                    }
+                    if (score > best){
+                        best = score;
+                        best_r = r;
+                        best_c = c;
+                        best_d = d;
+                    }
+                }
+            }
+        }
+
+        if (best_r >= 0 && best / len > -4.0){
+            int dr = dirs[best_d][0];
+            int dc = dirs[best_d][1];
+            p->results[i].found = 1;
+            p->results[i].x0 = best_c;
+            p->results[i].y0 = best_r;
+            p->results[i].x1 = best_c + dc * (len - 1);
+            p->results[i].y1 = best_r + dr * (len - 1);
+        }
+    }
+    free(probs);
+}
+
+static int solve_targets(Pipeline *p, const OcrConfig *grid_cfg){
     if (p->target_count <= 0){
         return 0;
     }
@@ -326,6 +595,7 @@ static int solve_targets(Pipeline *p){
             p->results[i].y1 = out[3];
         }
     }
+    probability_fallback(p, grid_cfg);
     return 0;
 }
 
@@ -432,22 +702,92 @@ Pipeline *pipeline_run(const char *image_path, const char *model_path,
                 model_path);
     }
 
-    for (int r = 0; r < p->grid.rows; r++){
-        for (int c = 0; c < p->grid.cols; c++){
-            p->grid.grid[r][c] = p->ocr_ok
-                ? predict_letter(p, p->cells->cells[r][c], 0) : '?';
-        }
-    }
+    int word_count = (p->word_images && p->word_images->count > 0)
+                     ? p->word_images->count : 0;
 
-    if (p->word_images && p->word_images->count > 0){
-        p->ocr_word_count = p->word_images->count;
-        p->ocr_words = calloc((size_t)p->ocr_word_count, sizeof(char *));
-        if (!p->ocr_words){
+    char **word_texts[WORD_CONFIG_COUNT] = {0};
+    for (int wc = 0; wc < WORD_CONFIG_COUNT; wc++){
+        if (word_count == 0){
+            break;
+        }
+        word_texts[wc] = calloc((size_t)word_count, sizeof(char *));
+        if (!word_texts[wc]){
+            for (int j = 0; j < wc; j++){
+                free_string_array(word_texts[j], word_count);
+            }
             pipeline_free(p);
             return NULL;
         }
-        for (int i = 0; i < p->ocr_word_count; i++){
-            p->ocr_words[i] = ocr_word(p, &p->word_images->words[i]);
+        for (int i = 0; i < word_count; i++){
+            word_texts[wc][i] = ocr_word_cfg(p, &p->word_images->words[i],
+                                             &WORD_CONFIGS[wc]);
+        }
+    }
+
+    Grid *grids = calloc(GRID_CONFIG_COUNT, sizeof(Grid));
+    if (!grids){
+        for (int wc = 0; wc < WORD_CONFIG_COUNT; wc++){
+            free_string_array(word_texts[wc], word_count);
+        }
+        pipeline_free(p);
+        return NULL;
+    }
+    for (int gc = 0; gc < GRID_CONFIG_COUNT; gc++){
+        build_grid_cfg(p, &GRID_CONFIGS[gc], &grids[gc]);
+    }
+
+    int best_word = -1;
+    int best_grid = 0;
+    int best_matches = -1;
+
+    if (target_count > 0 && targets){
+        for (int gc = 0; gc < GRID_CONFIG_COUNT; gc++){
+            int matches = count_found(&grids[gc], targets, target_count);
+            if (matches > best_matches){
+                best_matches = matches;
+                best_grid = gc;
+            }
+        }
+        int best_word_matches = -1;
+        for (int wc = 0; wc < WORD_CONFIG_COUNT; wc++){
+            if (word_count == 0){
+                break;
+            }
+            int matches = count_found(&grids[best_grid], word_texts[wc],
+                                      word_count);
+            if (matches > best_word_matches){
+                best_word_matches = matches;
+                best_word = wc;
+            }
+        }
+    } else {
+        for (int wc = 0; wc < WORD_CONFIG_COUNT; wc++){
+            if (word_count == 0){
+                break;
+            }
+            for (int gc = 0; gc < GRID_CONFIG_COUNT; gc++){
+                int matches = count_found(&grids[gc], word_texts[wc],
+                                          word_count);
+                if (matches > best_matches){
+                    best_matches = matches;
+                    best_word = wc;
+                    best_grid = gc;
+                }
+            }
+        }
+    }
+
+    p->grid = grids[best_grid];
+    free(grids);
+
+    if (word_count > 0 && best_word >= 0){
+        p->ocr_words = word_texts[best_word];
+        p->ocr_word_count = word_count;
+        word_texts[best_word] = NULL;
+    }
+    for (int wc = 0; wc < WORD_CONFIG_COUNT; wc++){
+        if (word_texts[wc]){
+            free_string_array(word_texts[wc], word_count);
         }
     }
 
@@ -463,7 +803,7 @@ Pipeline *pipeline_run(const char *image_path, const char *model_path,
         }
     }
 
-    if (solve_targets(p) != 0){
+    if (solve_targets(p, &GRID_CONFIGS[best_grid]) != 0){
         pipeline_free(p);
         return NULL;
     }
