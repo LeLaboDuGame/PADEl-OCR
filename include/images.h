@@ -7,7 +7,9 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
 #include <math.h>
+#include <string.h>
 #define PI 3.14159265358979323846
+
 
 
 typedef struct{
@@ -37,8 +39,13 @@ int save_cells(const Image *gray, const int *cols, int ncols, const int *rows, i
 void compute_histogram(const Image *src, int hist[256]);
 int otsu_treshold(const Image *src);
 Image *treshold(const Image *src, int t);
-
-
-
+Image *convolve(const Image *src, const float *kernel, int ksize);
+Image *median_filter(const Image *src, int radius);
+Image *stretch_contrast(const Image *src);
+Image *adaptive_threshold(const Image *src, int window, float k);
+double estimate_skew_angle(const Image *bin);
+int detect_grid_from_letters(const Image *bin, int **cols, int *ncols,int **rows, int *nrows);
+int lines_are_regular(const int *p, int n);
+int save_words(const Image *gray, const Image *bin, const int *cols, int ncols,const int *rows, int nrows);
 
 #endif

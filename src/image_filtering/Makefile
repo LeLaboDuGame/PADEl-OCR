@@ -7,7 +7,7 @@ INCLUDE := -I$(ROOT_DIR)/include
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 SDL2_image)
 SDL_LIBS := $(shell pkg-config --libs sdl2 SDL2_image)
 
-SRC := $(FILTER_DIR)main.c $(FILTER_DIR)images.c $(FILTER_DIR)filters.c $(FILTER_DIR)grid.c $(FILTER_DIR)cells.c
+SRC := $(FILTER_DIR)main.c $(FILTER_DIR)images.c $(FILTER_DIR)filters.c $(FILTER_DIR)grid.c $(FILTER_DIR)cells.c $(FILTER_DIR)skew.c
 HEADERS := $(ROOT_DIR)/include/images.h
 TARGET := filter
 
